@@ -1,14 +1,3 @@
-export interface CapConfig {
-	/** Target contextWindow value to cap affected models at. */
-	cap: number;
-	/** Only cap models whose native contextWindow exceeds this value. */
-	appliesOver: number;
-	/** Case-insensitive `model.id` substrings; `"*"` matches every model. */
-	matchPatterns: string[];
-	/** Per-model-id overrides. Always win over pattern matching. */
-	models: Record<string, number>;
-}
-
 export interface CappableModel {
 	provider: string;
 	id: string;
@@ -26,74 +15,54 @@ export type CapCommand =
 /** Bare numbers up to this value are percentages; larger numbers are tokens. */
 export const MAX_PERCENT = 100;
 
-export const DEFAULT_CONFIG: CapConfig = {
-	cap: 200_000,
-	appliesOver: 200_000,
-	matchPatterns: ["anthropic", "claude"],
-	models: {},
-};
-
-interface CapOptions {
-	sessionCap?: SessionCap;
-	reserveTokens?: (model: CappableModel) => number;
-}
-
-const DEFAULT_RESERVE_TOKENS = 16_384;
-const WINDOW_STATE = Symbol.for("pi-context-cap.capped-windows");
 interface Window {
 	native: number;
 	applied: number;
 }
+
+// Shared across extension copies in one process: Pi shares model objects between sessions.
+const WINDOW_STATE = Symbol.for("pi-context-cap.windows.v3");
 interface WindowState {
-	/** Latest batch's caps keyed by model and applied window, for recognizing copies. */
-	known: Map<string, Window>;
-	/** Windows this extension wrote to specific model objects. */
-	capped: Map<CappableModel, Window>;
+	/** Windows this extension wrote, per model object. */
+	written: Map<CappableModel, Window>;
+	/** The same windows by provider/id@applied, to recognize spread copies of written models. */
+	copies: Map<string, Window>;
 }
-const { known: knownWindows, capped: cappedWindows } =
-	((globalThis as { [WINDOW_STATE]?: WindowState })[WINDOW_STATE] ??= { known: new Map(), capped: new Map() });
+const { written, copies } =
+	((globalThis as { [WINDOW_STATE]?: WindowState })[WINDOW_STATE] ??= { written: new Map(), copies: new Map() });
 
-/** Applies caps in place and returns how many provider/id models are below their native window. */
-export function applyCaps(models: Iterable<CappableModel>, cfg: CapConfig, options: CapOptions = {}): number {
-	// Resolve every window before writing any, so a failing lookup leaves the catalog unchanged.
-	const updates = [...new Set(models)].flatMap((model) => {
-		const native = nativeWindow(model);
-		if (native === undefined) return [];
-		const requested = options.sessionCap
-			? sessionCapTokens(options.sessionCap, native)
-			: resolveConfiguredCap(model.id, native, cfg);
-		return [{ model, window: { native, applied: clampCap(requested, native, options.reserveTokens?.(model)) } }];
-	});
-	for (const { model, window } of updates) setWindow(model, window);
-	knownWindows.clear();
-	const capped = updates.filter(({ window }) => window.applied < window.native);
-	for (const { model, window } of capped) knownWindows.set(copyKey(model, window.applied), window);
-	return new Set(capped.map(({ model }) => modelKey(model))).size;
-}
-
-/** Restores native windows on tracked models and on copies of them; other objects keep their own windows. */
-export function restoreWindows(models: Iterable<CappableModel> = []): void {
-	for (const model of new Set([...cappedWindows.keys(), ...models])) {
-		const window = lastAppliedWindow(model);
-		if (window && window.native !== window.applied) model.contextWindow = window.native;
+/** Writes a window, remembering the native one; returns false if the model did not retain it. May throw on read-only models. */
+export function writeWindow(model: CappableModel, applied: number): boolean {
+	const native = nativeWindow(model);
+	model.contextWindow = applied;
+	if (model.contextWindow !== applied) return false;
+	if (native !== undefined) {
+		written.set(model, { native, applied });
+		copies.set(copyKey(model, applied), { native, applied });
 	}
-	cappedWindows.clear();
-	knownWindows.clear();
+	return true;
 }
 
+/** Restores native windows this extension wrote, on tracked models and on copies of them. */
+export function restoreWindows(models: Iterable<CappableModel> = []): void {
+	for (const model of new Set([...written.keys(), ...models])) {
+		const window = lastWritten(model);
+		if (window) model.contextWindow = window.native;
+	}
+	written.clear();
+	copies.clear();
+}
+
+/** The window the provider reported before this extension wrote one, or undefined if unknown. */
 export function nativeWindow(model: CappableModel): number | undefined {
-	const current = Math.floor(model.contextWindow ?? 0);
-	return lastAppliedWindow(model)?.native ?? (isValidWindow(current) ? current : undefined);
+	const current = model.contextWindow;
+	return lastWritten(model)?.native ?? (typeof current === "number" && current > 0 ? current : undefined);
 }
 
-export function resolveConfiguredCap(modelId: string, native: number, cfg: CapConfig): number | undefined {
-	if (Object.hasOwn(cfg.models, modelId)) return cfg.models[modelId];
-	return native > cfg.appliesOver && matchesPatterns(modelId, cfg.matchPatterns) ? cfg.cap : undefined;
-}
-
-export function clampCap(requested: number | undefined, native: number, reserveTokens = DEFAULT_RESERVE_TOKENS): number {
-	if (typeof requested !== "number" || !Number.isFinite(requested)) return native;
-	return Math.min(native, Math.max(1, 2 * reserveTokens, Math.floor(requested)));
+/** Truncates a session cap to whole tokens within [1, native]. */
+export function sessionWindow(cap: SessionCap, native: number): number {
+	const requested = "tokens" in cap ? cap.tokens : (cap.percent / MAX_PERCENT) * native;
+	return Number.isFinite(requested) ? Math.min(native, Math.max(1, Math.floor(requested))) : native;
 }
 
 export function parseCapCommand(args: string): CapCommand {
@@ -117,6 +86,17 @@ export function parseSessionCap(input: string): SessionCap {
 	return tokens <= Number.MAX_SAFE_INTEGER ? { tokens } : { percent: MAX_PERCENT };
 }
 
+/** Reads a persisted session cap; an empty entry clears it and an unusable number means native. */
+export function readSessionCap(entry: unknown): SessionCap | undefined {
+	if (typeof entry !== "object" || entry === null) return undefined;
+	const tokens = Object.hasOwn(entry, "tokens") && "tokens" in entry;
+	const percent = Object.hasOwn(entry, "percent") && "percent" in entry;
+	if (tokens === percent) return undefined;
+	if (tokens && isPositive(entry.tokens)) return { tokens: entry.tokens };
+	if (percent && isPositive(entry.percent)) return { percent: entry.percent };
+	return { percent: MAX_PERCENT };
+}
+
 export function formatSessionCap(cap: SessionCap): string {
 	if ("tokens" in cap) return `${formatTokens(cap.tokens)} tokens`;
 	return cap.percent === MAX_PERCENT ? "max (native windows)" : `${cap.percent}% of native`;
@@ -126,35 +106,16 @@ export function formatTokens(tokens: number): string {
 	return tokens.toLocaleString("en-US");
 }
 
-function setWindow(model: CappableModel, window: Window): void {
-	model.contextWindow = window.applied;
-	if (window.applied < window.native) cappedWindows.set(model, window);
-	else cappedWindows.delete(model);
-}
-
-function lastAppliedWindow(model: CappableModel): Window | undefined {
-	// Without an object record, only a matching cap is evidence of a copy.
-	const window = cappedWindows.get(model) ?? knownWindows.get(copyKey(model, model.contextWindow));
+function lastWritten(model: CappableModel): Window | undefined {
+	// Without an object record, only a matching written window is evidence of a copy.
+	const window = written.get(model) ?? copies.get(copyKey(model, model.contextWindow));
 	return window?.applied === model.contextWindow ? window : undefined;
 }
 
 function copyKey(model: CappableModel, applied: CappableModel["contextWindow"]): string {
-	return `${modelKey(model)}@${applied}`;
+	return `${model.provider}/${model.id}@${applied}`;
 }
 
-function modelKey(model: CappableModel): string {
-	return `${model.provider}/${model.id}`;
-}
-
-function isValidWindow(window: number): boolean {
-	return Number.isSafeInteger(window) && window > 0;
-}
-
-function sessionCapTokens(cap: SessionCap, native: number): number {
-	return "tokens" in cap ? cap.tokens : (cap.percent / MAX_PERCENT) * native;
-}
-
-function matchesPatterns(modelId: string, patterns: string[]): boolean {
-	const id = modelId.toLowerCase();
-	return patterns.some((p) => p === "*" || id.includes(p.toLowerCase()));
+function isPositive(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
 }

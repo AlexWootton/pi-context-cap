@@ -15,7 +15,7 @@ contextTokens > contextWindow - reserveTokens
 
 For a Claude model with a native 1,000,000-token window and the default `reserveTokens = 16384`, that means compaction doesn't fire until **~983,616 tokens** — which is probably not what you want for day-to-day use. Sessions that actually approach 1M are slow per turn, carry a lot of noise the model has to attend to, and cost a lot each time they round-trip.
 
-This extension caps `contextWindow` in pi's in-memory model registry at session start, so compaction fires at a user-chosen ceiling (default 200,000) instead. Everything else in pi's compaction machinery — the summarizer model, the prompt, the recovery flow, `/compact`, `session_before_compact` hooks — is unchanged.
+This extension caps `contextWindow` in pi's in-memory model registry at session start and reapplies the configured cap to the selected model before an idle prompt. This lowers the auto-compaction threshold (default cap 200,000) without imposing a hard request limit. Only a validated positive integer can be written as a cap; positive provider-reported windows can still be lowered even if their metadata is unusually large or fractional. Everything else in pi's compaction machinery — the summarizer model, the prompt, the recovery flow, `/compact`, `session_before_compact` hooks — is unchanged.
 
 On Opus 4.7 or Sonnet 4.6 you'll see:
 
@@ -27,7 +27,7 @@ Context: 182,411 / 200,000 (91%)
 
 ## Install
 
-Requires Pi 1.11.0 or later (`@earendil-works/pi-coding-agent`).
+Requires Pi 0.73.1 or later.
 
 ```bash
 # From npm (recommended)
@@ -41,13 +41,13 @@ git clone https://github.com/AlexWootton/pi-context-cap
 pi install ./pi-context-cap
 ```
 
-**Default behavior:** the extension targets 200,000 tokens for models whose `id` contains `"anthropic"` or `"claude"` and whose native window exceeds 200,000 tokens.
+**Default behavior:** any model whose `id` contains `"anthropic"` or `"claude"` and whose native `contextWindow > 200_000` is capped at exactly `200_000`. All other models are left alone.
 
 ## Why you might want this
 
 - **Shorter working memory per turn.** Every turn pays for every token currently in context. Capping at 200k instead of 1M means each turn is billed against a smaller working set, and pi summarizes older history rather than carrying it at full fidelity.
 - **Honest `/context` meter.** A meter that fills toward 1M tells you very little; a meter that fills toward the ceiling *you chose* actually tells you when compaction is coming.
-- **Earlier compaction.** Set a lower threshold to summarize history before it approaches the native window.
+- **More predictable pacing.** A smaller cap encourages compaction earlier, reducing the risk of unexpectedly large turns. This is not a guarantee of maximum tokens or cost.
 - **No server-side equivalent for "Opus 4.7 capped at 200k."** Anthropic's API doesn't expose a wire-level "serve this model in 200k mode" toggle — the model identifier determines the mode. If you want to *stay on 4.7/4.6* but use less of its window, this extension does that client-side.
 
 ### What this is *not*
@@ -80,7 +80,7 @@ Drop a JSON file at either path:
 }
 ```
 
-All keys are optional. Values shown are the defaults.
+All keys are optional. Values shown are the defaults. `cap` and each `models` entry must be positive safe integers; `appliesOver` must be a non-negative safe integer (zero is allowed). `matchPatterns` must be an array of strings. Invalid values produce warnings and retain the corresponding valid lower-priority values; a malformed or unreadable JSON file is ignored. Valid sibling fields still apply.
 
 ### Examples
 
@@ -140,11 +140,11 @@ Use `/context-cap` to change the cap for the current session without editing con
 
 A session cap replaces the configured caps for every model, up to each model’s native window. Pi saves the setting outside model context. It survives `/reload` and `/resume`, follows the active branch in `/tree`, and carries into `/fork` if the fork includes the cap entry. `/new` starts with the configured caps.
 
-Configured and session caps round down to whole tokens. The minimum is twice Pi’s configured `compaction.reserveTokens` (32,768 tokens by default). If the native window is smaller than the minimum, or the requested cap exceeds the native window, the model uses its native window.
+Session caps round down to whole tokens, between 1 and each model's native window. Like configured caps, a cap at or below Pi's default 16,384-token reserve produces a warning but is applied as set.
 
-The command applies immediately, even while Pi is streaming. Lower the threshold before Pi’s next compaction check when the session is close to its context limit. It does not interrupt a request that is already in flight.
+The command applies immediately, even while Pi is streaming, so you can lower the threshold before Pi’s next compaction check when a session is close to its context limit. It does not interrupt a request already in flight. This is the only write the extension makes while Pi is streaming.
 
-**Use one live Pi session per process.** Pi shares built-in model objects between sessions in the same process. If the extension sees a second live session, it restores native windows, suspends all caps, and refuses `/context-cap` until one session remains. The remaining session reapplies its own cap on its next input or model event. Run concurrent sessions in separate processes, including sessions embedded through the software development kit (SDK). The extension cannot detect sessions that do not load it or that bypass Pi’s session lifecycle events.
+**Use one live Pi session per process for session caps.** Pi shares model objects between sessions in the same process. If the extension sees a second live session while a session cap is active, it restores native windows, falls back to configured caps, and refuses `/context-cap` until one session remains.
 
 ## Other use cases
 
@@ -160,27 +160,34 @@ All of these are one-file config changes.
 
 **Does:**
 - Cap `contextWindow` on matching models so pi's built-in auto-compaction fires at the cap point.
-- Emit a notification on session start when any model is capped.
+- Emit a `capped N model(s)` notification when a cap is applied on session start.
+- Reapply the cap to the selected model and its registry entry after model selection or before an idle prompt.
 - Let `/context-cap` set a cap for the current session only.
 - Work with all of pi's compaction machinery (including `session_before_compact` hooks, manual `/compact`, and compaction error recovery) without modification.
 - Apply project config on top of global config.
 
 **Does not:**
 - Replace or duplicate pi's compaction logic.
-- Change token prices or edit conversation messages.
-- Apply any configured cap if `matchPatterns` is empty and `models` has no entries.
+- Touch token billing, API requests, or the messages array.
+- Cap any model if `matchPatterns` is empty *and* `models` has no entries (you've told it to do nothing).
 - Prevent a *single* turn from crossing the cap if that turn's new content exceeds the reserve buffer — see **Caveats**.
 
 ## Caveats
 
 Pi uses the reported window to limit request output tokens. A lower cap reduces the output budget when the available context is the limiting factor.
 
-Pi's compaction trigger checks the **previous assistant's** reported input-token usage. So if one turn adds more than `reserveTokens` (default ~16k tokens) of fresh content — say, three large file reads plus a long bash dump — the next request may be sent with more input tokens than the cap despite this extension being active.
+Pi's compaction machinery checks reported or estimated context usage at particular boundaries. A large amount of fresh content (such as tool output or a pasted document) can still send a request above the configured cap. For a more conservative buffer:
 
-For typical conversational coding, this is rare. For stricter guarantees:
+- Set `cap` below your target (e.g. `180000` instead of 200k).
+- Consider your actual `compaction.reserveTokens` and `compaction.keepRecentTokens` settings. Under Pi's defaults, a cap at or below the 16,384-token reserve gives a zero or negative compaction threshold. The extension warns about this without rewriting your valid configuration; a custom reserve may differ from that default.
 
-- Set `cap` below your actual ceiling (e.g. `180000` to stay well under 200k).
-- Or bump `compaction.reserveTokens` in `~/.pi/agent/settings.json` (affects *all* models, not just the capped ones).
+Neither adjustment guarantees a hard token or cost ceiling. Compaction must also be enabled in Pi.
+
+### Model metadata and process scope
+
+The extension only lowers a reported positive window; it never guesses or restores a larger native window from an already mutated model. Restart the Pi process after changing caps or removing exceptions, especially if you want to raise or remove an existing cap. A reload cannot reliably reconstruct a previously overwritten window. Session caps are the exception within one process: the extension records each native window before its first write, so `/context-cap max` and `/context-cap off` can restore it.
+
+Separate Pi processes have independent model metadata. Embedded SDK sessions in the same process can share model objects, even through separate registries, so this extension does not provide session isolation in that situation. Avoid conflicting cap policies in a shared process until Pi supplies a session-local mechanism. Other extensions that write model metadata can also interact with this extension.
 
 ## See also
 
@@ -190,7 +197,7 @@ For typical conversational coding, this is rare. For stricter guarantees:
 
 ## How it works
 
-Pi's `ModelRegistry.getAll()` returns a live array of `Model` objects. The extension mutates `model.contextWindow` on each matching entry at `session_start` before any LLM request is built. Pi's [`shouldCompact()`](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/compaction/compaction.ts) reads this value directly:
+Pi's `ModelRegistry.getAll()` exposes model objects. The extension lowers the reported `model.contextWindow` on matching entries at `session_start` and rechecks the selected model and its registry entry before idle prompts. Pi's [`shouldCompact()`](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/compaction/compaction.ts) reads this value directly:
 
 ```typescript
 export function shouldCompact(contextTokens, contextWindow, settings) {
@@ -199,7 +206,7 @@ export function shouldCompact(contextTokens, contextWindow, settings) {
 }
 ```
 
-So the cap flows through to every existing compaction code path automatically. The extension remembers each model's native window, so lowering, raising, or clearing a session cap is reversible. It reapplies caps before each agent run in case another extension refreshed model metadata.
+This lets Pi's own compaction checks use the reported window. The extension does not replace Pi's token accounting or compaction implementation.
 
 ### A note on extension load order
 
@@ -222,7 +229,11 @@ For typical single-extension usage this is a non-issue.
 pi remove npm:pi-context-cap
 ```
 
-Fully reversible. Pi's ModelRegistry is rebuilt on each launch from pi-ai's canonical model list, so removing the extension restores every affected model's native window on the next startup.
+Removing the extension and restarting the Pi process restores fresh model metadata. Merely unloading it in an existing process does not undo in-place mutations.
+
+## Development tests
+
+Run `npm test` with Node 24. The tests run the extension entry point against an isolated Pi API/config fixture; no provider requests or live Pi session are used. They do not replace full integration testing against a real Pi release.
 
 ## License
 

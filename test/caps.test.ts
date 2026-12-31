@@ -1,107 +1,74 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import {
-	applyCaps,
-	type CapConfig,
-	DEFAULT_CONFIG,
 	formatSessionCap,
 	nativeWindow,
 	parseCapCommand,
 	parseSessionCap,
+	readSessionCap,
 	restoreWindows,
+	sessionWindow,
+	writeWindow,
 } from "../caps.ts";
-
-const CONFIG: CapConfig = { cap: 200_000, appliesOver: 200_000, matchPatterns: ["claude"], models: {} };
 
 function claude(contextWindow = 1_000_000) {
 	return { provider: "anthropic", id: "claude-opus", contextWindow };
 }
 
-function gpt(contextWindow: number) {
-	return { provider: "openai", id: "gpt", contextWindow };
-}
-
-describe("applyCaps", () => {
+describe("writeWindow and nativeWindow", () => {
 	afterEach(() => restoreWindows());
 
-	it("applies the configured cap to matching models", () => {
+	it("remembers the native window of a written model", () => {
 		const model = claude();
-		assert.equal(applyCaps([model], CONFIG), 1);
-		assert.equal(model.contextWindow, 200_000);
+		assert.equal(writeWindow(model, 200_000), true);
+		assert.deepEqual([model.contextWindow, nativeWindow(model)], [200_000, 1_000_000]);
 	});
 
-	it("leaves non-matching models unchanged", () => {
-		const model = { ...gpt(1_000_000), id: "gpt-nonmatching" };
-		assert.equal(applyCaps([model], CONFIG), 0);
-		assert.equal(model.contextWindow, 1_000_000);
-	});
-
-	it("lets a per-model override win over patterns", () => {
+	it("recognizes a spread copy of a written model", () => {
 		const model = claude();
-		applyCaps([model], { ...CONFIG, models: { "claude-opus": 300_000 } });
-		assert.equal(model.contextWindow, 300_000);
-	});
-
-	it("lets a token session cap override config for every model", () => {
-		const models = [claude(), gpt(400_000)];
-		applyCaps(models, CONFIG, { sessionCap: { tokens: 128_000 } });
-		assert.deepEqual(models.map((m) => m.contextWindow), [128_000, 128_000]);
-	});
-
-	it("scales a percent session cap by each native window", () => {
-		const models = [claude(), gpt(400_000)];
-		applyCaps(models, CONFIG);
-		applyCaps(models, CONFIG, { sessionCap: { percent: 50 } });
-		assert.deepEqual(models.map((m) => m.contextWindow), [500_000, 200_000]);
-	});
-
-	it("raises a session cap above config up to the native window", () => {
-		const model = claude();
-		applyCaps([model], CONFIG);
-		applyCaps([model], CONFIG, { sessionCap: { tokens: 500_000 } });
-		assert.equal(model.contextWindow, 500_000);
-		applyCaps([model], CONFIG, { sessionCap: { tokens: 2_000_000 } });
-		assert.equal(model.contextWindow, 1_000_000);
-	});
-
-	it("restores native windows for a 100 percent session cap", () => {
-		const models = [claude(), { ...claude(), id: "claude-sonnet" }];
-		applyCaps(models, { ...CONFIG, models: { "claude-sonnet": 100_000 } });
-		assert.equal(applyCaps(models, CONFIG, { sessionCap: { percent: 100 } }), 0);
-		assert.deepEqual(models.map((m) => m.contextWindow), [1_000_000, 1_000_000]);
-	});
-
-	it("restores the configured cap when the session cap clears", () => {
-		const model = claude();
-		applyCaps([model], CONFIG, { sessionCap: { tokens: 100_000 } });
-		applyCaps([model], CONFIG);
-		assert.equal(model.contextWindow, 200_000);
+		writeWindow(model, 200_000);
+		assert.equal(nativeWindow({ ...model }), 1_000_000);
 	});
 
 	it("treats an externally replaced window as the new native window", () => {
-		const model = { ...claude(), id: "claude-alias" };
-		applyCaps([model], CONFIG);
+		const model = claude();
+		writeWindow(model, 200_000);
 		model.contextWindow = 400_000;
 		assert.equal(nativeWindow(model), 400_000);
 	});
 
-	it("does not apply any caps if a later reserve lookup fails", () => {
-		const models = [claude(), gpt(400_000)];
-		assert.throws(() => applyCaps(models, CONFIG, {
-			sessionCap: { tokens: 128_000 },
-			reserveTokens(model) {
-				if (model.id === "gpt") throw new Error("invalid reserve");
-				return 16_384;
-			},
-		}), /invalid reserve/);
-		assert.deepEqual(models.map((model) => model.contextWindow), [1_000_000, 400_000]);
+	it("restores written models and copies, leaving other objects alone", () => {
+		const model = claude(), copy = { ...claude(), contextWindow: 200_000 }, fresh = claude(400_000);
+		writeWindow(model, 200_000);
+		restoreWindows([copy, fresh]);
+		assert.deepEqual([model, copy, fresh].map((m) => m.contextWindow), [1_000_000, 1_000_000, 400_000]);
 	});
 
-	it("skips models without a positive window", () => {
-		applyCaps([claude()], CONFIG);
-		const models = [claude(0), { ...claude(), contextWindow: undefined }];
-		assert.equal(applyCaps(models, DEFAULT_CONFIG), 0);
-		assert.deepEqual(models.map((model) => model.contextWindow), [0, undefined]);
+	it("has no native window for unknown limits", () => {
+		assert.deepEqual([claude(0), { ...claude(), contextWindow: undefined }].map(nativeWindow), [undefined, undefined]);
+	});
+});
+
+describe("sessionWindow", () => {
+	it("truncates tokens to whole tokens within [1, native]", () => {
+		assert.deepEqual([0.1, 50_000.9, 2_000_000, Infinity].map((tokens) => sessionWindow({ tokens }, 1_000_000)), [1, 50_000, 1_000_000, 1_000_000]);
+	});
+
+	it("scales percent by the native window", () => {
+		assert.deepEqual([50, 100, 0.0001].map((percent) => sessionWindow({ percent }, 400_000)), [200_000, 400_000, 1]);
+	});
+});
+
+describe("readSessionCap", () => {
+	it("reads valid entries and treats empty or ambiguous entries as cleared", () => {
+		assert.deepEqual([{ tokens: 128_000 }, { percent: 50 }, {}, null, "128k", { tokens: 1, percent: 1 }].map(readSessionCap),
+			[{ tokens: 128_000 }, { percent: 50 }, undefined, undefined, undefined, undefined]);
+	});
+
+	it("treats unusable numbers as the native window", () => {
+		for (const entry of [{ tokens: null }, { tokens: 0 }, { percent: -25 }, { percent: "50" }, { tokens: NaN }]) {
+			assert.deepEqual(readSessionCap(entry), { percent: 100 }, JSON.stringify(entry));
+		}
 	});
 });
 

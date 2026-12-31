@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, it, type TestContext } from "node:test";
-import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@mariozechner/pi-coding-agent";
 import install from "../index.ts";
 
 const fixtureRoot = mkdtempSync(join(import.meta.dirname, ".context-cap-"));
@@ -22,25 +22,26 @@ it("does not apply or persist invalid command syntax", async (t) => {
 	}
 });
 
-it("clamps low, fractional and oversized command caps without storing non-finite numbers", async (t) => {
+it("truncates low, fractional and oversized command caps without storing non-finite numbers", async (t) => {
 	const session = harness(t, { models: [model(), model("small", 24_000)] });
 	await session.start();
-	for (const [input, effective] of [
-		["0.0001k", 32_768],
-		["101", 32_768],
-		["50.0009k", 50_000],
-		["2m", 1_000_000],
-		["150%", 1_000_000],
-		["9".repeat(400), 1_000_000],
+	for (const [input, windows] of [
+		["0.0001k", [1, 1]],
+		["101", [101, 101]],
+		["50.0009k", [50_000, 24_000]],
+		["2m", [1_000_000, 24_000]],
+		["150%", [1_000_000, 24_000]],
+		["9".repeat(400), [1_000_000, 24_000]],
 	] as const) {
 		await session.command(input);
 		assert.equal(session.notices.at(-1)?.level, "info", input);
-		assert.deepEqual(session.windows(), [effective, 24_000], input);
+		assert.deepEqual(session.windows(), windows, input);
 	}
+	assert(session.notices.some((n) => /default compaction reserve/.test(n.message)));
 	assert.deepEqual(session.entries().at(-1)?.data, { percent: 100 });
 });
 
-it("clamps malformed and oversized persisted entries and does not rewrite them", async (t) => {
+it("truncates malformed and oversized persisted entries and does not rewrite them", async (t) => {
 	const session = harness(t);
 	await session.start();
 	for (const [entry, effective] of [
@@ -52,9 +53,9 @@ it("clamps malformed and oversized persisted entries and does not rewrite them",
 		[{ percent: "50" }, 1_000_000],
 		[{ tokens: NaN }, 1_000_000],
 		[{ percent: Infinity }, 1_000_000],
-		[{ tokens: 0 }, 32_768],
-		[{ percent: -25 }, 32_768],
-		[{ percent: 1.25 }, 32_768],
+		[{ tokens: 0 }, 1_000_000],
+		[{ percent: -25 }, 1_000_000],
+		[{ percent: 1.25 }, 12_500],
 		[{ tokens: 50_000.9 }, 50_000],
 		[{ tokens: 2_000_000 }, 1_000_000],
 		[{ percent: 110 }, 1_000_000],
@@ -117,12 +118,13 @@ it("restores shared windows and refuses commands when a second session starts", 
 	second.model = { ...shared };
 	second.manager.appendCustomEntry("context-cap", { tokens: 64_000 });
 	await second.start("resume");
-	await first.emit("input");
-	await second.emit("before_agent_start");
 	assert.deepEqual(
 		[shared.contextWindow, distinct.contextWindow, first.model.contextWindow, second.model.contextWindow],
-		[1_000_000, 400_000, 1_000_000, 1_000_000],
+		[1_000_000, 200_000, 1_000_000, 200_000],
 	);
+	// Without a session cap, idle input keeps upstream's shared configured cap.
+	await first.emit("input");
+	assert.deepEqual([shared.contextWindow, first.model.contextWindow], [200_000, 200_000]);
 
 	for (const session of [first, second]) {
 		const before = session.entries();
@@ -130,7 +132,7 @@ it("restores shared windows and refuses commands when a second session starts", 
 		assert.match(session.notices.at(-1)?.message ?? "", /one live Pi session per process/);
 		assert.equal(session.notices.at(-1)?.level, "error");
 		assert.deepEqual(session.entries(), before);
-		assert.equal(shared.contextWindow, 1_000_000);
+		assert.equal(shared.contextWindow, 200_000);
 	}
 
 	await first.emit("session_shutdown", "quit");
@@ -154,19 +156,19 @@ it("follows branch history across tree navigation, fork, reload, new and resume"
 	await session.emit("session_tree");
 	assert.equal(session.model.contextWindow, 500_000);
 
-	const fork = SessionManager.inMemory(session.cwd, undefined, [
-		session.manager.getHeader()!, ...session.manager.getEntries(),
-	]);
-	fork.createBranchedSession(forkPoint);
+	// A fork from forkPoint carries that branch's cap entry.
+	const fork = SessionManager.inMemory(session.cwd);
+	fork.appendCustomEntry("context-cap", { tokens: 128_000 });
 	let active = session;
-	for (const [reason, manager, effective] of [
-		["fork", fork, 128_000],
-		["reload", fork, 128_000],
-		["new", SessionManager.inMemory(), 200_000],
-		["resume", session.manager, 500_000],
+	// afterShutdown: a session cap restores native windows on shutdown; configured caps stay.
+	for (const [reason, manager, effective, afterShutdown] of [
+		["fork", fork, 128_000, 1_000_000],
+		["reload", fork, 128_000, 1_000_000],
+		["new", SessionManager.inMemory(), 200_000, 1_000_000],
+		["resume", session.manager, 500_000, 200_000],
 	] as const) {
 		await active.emit("session_shutdown", reason);
-		assert.equal(session.model.contextWindow, 1_000_000, reason);
+		assert.equal(session.model.contextWindow, afterShutdown, reason);
 		active = harness(t, { manager, models: [session.model] });
 		await active.start(reason);
 		assert.equal(active.model.contextWindow, effective, reason);
@@ -181,7 +183,7 @@ it("applies a command while the agent is in flight", async (t) => {
 	assert.deepEqual(session.entries().at(-1)?.data, { tokens: 128_000 });
 });
 
-it("uses only own per-model overrides and clamps them with Pi's compaction settings", async (t) => {
+it("uses only own per-model overrides and warns, without overriding, on caps below the reserve", async (t) => {
 	const session = harness(t, { models: [model(), model("constructor", 400_000), model("short")] });
 	mkdirSync(join(session.cwd, ".pi", "extensions"), { recursive: true });
 	writeFileSync(join(session.cwd, ".pi", "extensions", "context-cap.json"), JSON.stringify({
@@ -189,19 +191,13 @@ it("uses only own per-model overrides and clamps them with Pi's compaction setti
 		appliesOver: 0,
 		models: { "claude-test": 100, short: "invalid" },
 	}));
-	writeFileSync(join(session.cwd, ".pi", "settings.json"), JSON.stringify({
-		compaction: {
-			reserveTokens: 20_000,
-			keepRecentTokens: "invalid",
-			modelOverrides: { "test/claude-test": { reserveTokens: 30_000 } },
-		},
-	}));
 	await session.start();
-	assert.deepEqual(session.windows(), [60_000, 400_000, 1_000_000]);
+	assert.deepEqual(session.windows(), [100, 400_000, 1_000_000]);
+	assert(session.notices.some((n) => n.level === "warning" && /default compaction reserve/.test(n.message)));
 	await session.command("101");
-	assert.deepEqual(session.windows(), [60_000, 40_000, 40_000]);
+	assert.deepEqual(session.windows(), [101, 101, 101]);
 	await session.command("off");
-	assert.deepEqual(session.windows(), [60_000, 400_000, 1_000_000]);
+	assert.deepEqual(session.windows(), [100, 400_000, 1_000_000]);
 });
 
 function harness(t: TestContext, options: {
@@ -224,10 +220,13 @@ function harness(t: TestContext, options: {
 	const ctx = {
 		cwd,
 		model: models[0],
-		modelRegistry: { getAll: () => models },
+		modelRegistry: {
+			getAll: () => models,
+			find: (provider: string, id: string) => models.find((m) => m.provider === provider && m.id === id),
+		},
+		hasUI: true,
 		sessionManager: manager,
 		isIdle: options.isIdle ?? (() => true),
-		isProjectTrusted: () => true,
 		ui: { notify: (message: string, level: string) => notices.push({ message, level }) },
 	};
 	const context = ctx as unknown as ExtensionContext;
