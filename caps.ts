@@ -39,56 +39,48 @@ interface CapOptions {
 }
 
 const DEFAULT_RESERVE_TOKENS = 16_384;
-const WINDOW_STATE = Symbol.for("pi-context-cap.windows");
-interface WindowState {
-	native: Map<string, number>;
-	capped: Map<CappableModel, number>;
+const WINDOW_STATE = Symbol.for("pi-context-cap.capped-windows");
+interface Window {
+	native: number;
+	applied: number;
 }
-const { native: nativeWindows, capped: cappedWindows } =
-	((globalThis as { [WINDOW_STATE]?: WindowState })[WINDOW_STATE] ??= { native: new Map(), capped: new Map() });
+interface WindowState {
+	/** Last window applied per provider/id, used to recognize copies of a capped model. */
+	known: Map<string, Window>;
+	/** Windows this extension wrote to specific model objects. */
+	capped: Map<CappableModel, Window>;
+}
+const { known: knownWindows, capped: cappedWindows } =
+	((globalThis as { [WINDOW_STATE]?: WindowState })[WINDOW_STATE] ??= { known: new Map(), capped: new Map() });
 
-/** Applies caps in place and returns how many models are below their native window. */
+/** Applies caps in place and returns how many provider/id models are below their native window. */
 export function applyCaps(models: Iterable<CappableModel>, cfg: CapConfig, options: CapOptions = {}): number {
-	let cappedCount = 0;
-	for (const model of models) {
+	// Resolve every window before writing any, so a failing lookup leaves the catalog unchanged.
+	const updates = [...new Set(models)].flatMap((model) => {
 		const native = nativeWindow(model);
-		if (native === undefined) continue;
-		nativeWindows.set(modelKey(model), native);
+		if (native === undefined) return [];
 		const requested = options.sessionCap
 			? sessionCapTokens(options.sessionCap, native)
 			: resolveConfiguredCap(model.id, native, cfg);
-		const applied = clampCap(requested, native, options.reserveTokens?.(model));
-		model.contextWindow = applied;
-		if (applied < native) {
-			cappedWindows.set(model, applied);
-			cappedCount++;
-		} else {
-			cappedWindows.delete(model);
-		}
-	}
-	return cappedCount;
+		return [{ model, window: { native, applied: clampCap(requested, native, options.reserveTokens?.(model)) } }];
+	});
+	for (const { model, window } of updates) setWindow(model, window);
+	return new Set(updates.filter(({ window }) => window.applied < window.native).map(({ model }) => modelKey(model))).size;
 }
 
+/** Restores native windows on tracked models and on copies of them; other objects keep their own windows. */
 export function restoreWindows(models: Iterable<CappableModel> = []): void {
-	for (const [model, applied] of cappedWindows) {
-		const native = nativeWindow(model);
-		if (native === undefined) continue;
-		nativeWindows.set(modelKey(model), native);
-		if (model.contextWindow === applied) model.contextWindow = native;
+	for (const model of new Set([...cappedWindows.keys(), ...models])) {
+		const window = lastAppliedWindow(model);
+		if (window && window.native !== window.applied) model.contextWindow = window.native;
 	}
 	cappedWindows.clear();
-	for (const model of models) {
-		const native = nativeWindows.get(modelKey(model));
-		if (native !== undefined) model.contextWindow = native;
-	}
+	knownWindows.clear();
 }
 
 export function nativeWindow(model: CappableModel): number | undefined {
 	const current = Math.floor(model.contextWindow ?? 0);
-	const applied = cappedWindows.get(model);
-	// Only a known object can tell us another writer changed its window.
-	if (applied !== undefined && applied !== model.contextWindow && isValidWindow(current)) return current;
-	return nativeWindows.get(modelKey(model)) ?? (isValidWindow(current) ? current : undefined);
+	return lastAppliedWindow(model)?.native ?? (isValidWindow(current) ? current : undefined);
 }
 
 export function resolveConfiguredCap(modelId: string, native: number, cfg: CapConfig): number | undefined {
@@ -129,6 +121,19 @@ export function formatSessionCap(cap: SessionCap): string {
 
 export function formatTokens(tokens: number): string {
 	return tokens.toLocaleString("en-US");
+}
+
+function setWindow(model: CappableModel, window: Window): void {
+	model.contextWindow = window.applied;
+	knownWindows.set(modelKey(model), window);
+	if (window.applied < window.native) cappedWindows.set(model, window);
+	else cappedWindows.delete(model);
+}
+
+function lastAppliedWindow(model: CappableModel): Window | undefined {
+	// Without an object record, only a matching cap is evidence of a copy.
+	const window = cappedWindows.get(model) ?? knownWindows.get(modelKey(model));
+	return window?.applied === model.contextWindow ? window : undefined;
 }
 
 function modelKey(model: CappableModel): string {

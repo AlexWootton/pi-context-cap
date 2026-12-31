@@ -84,6 +84,20 @@ it("lowers, raises and clears caps on a spread copy and tracks native windows pe
 	}
 });
 
+it("uses fresh registry metadata when max follows a model refresh", async (t) => {
+	const original = model();
+	const models = [original];
+	const session = harness(t, { models });
+	await session.start();
+	assert.equal(original.contextWindow, 200_000);
+
+	const refreshed = { ...original, contextWindow: 400_000 };
+	models[0] = refreshed;
+	session.model = refreshed;
+	await session.command("max");
+	assert.equal(refreshed.contextWindow, 400_000);
+});
+
 it("restores shared windows and refuses commands when a second session starts", async (t) => {
 	const shared = model();
 	const first = harness(t, { models: [shared] });
@@ -93,15 +107,16 @@ it("restores shared windows and refuses commands when a second session starts", 
 
 	// A Pi reload can evaluate the entry point again in the same process.
 	const { default: secondInstall } = await import(new URL("../index.ts?second-runtime", import.meta.url).href);
-	const second = harness(t, { models: [shared], factory: secondInstall });
+	const distinct = { ...shared, contextWindow: 400_000 };
+	const second = harness(t, { models: [distinct], factory: secondInstall });
 	second.model = { ...shared };
 	second.manager.appendCustomEntry("context-cap", { tokens: 64_000 });
 	await second.start("resume");
 	await first.emit("input");
 	await second.emit("before_agent_start");
 	assert.deepEqual(
-		[shared.contextWindow, first.model.contextWindow, second.model.contextWindow],
-		[1_000_000, 1_000_000, 1_000_000],
+		[shared.contextWindow, distinct.contextWindow, first.model.contextWindow, second.model.contextWindow],
+		[1_000_000, 400_000, 1_000_000, 1_000_000],
 	);
 
 	for (const session of [first, second]) {
@@ -115,9 +130,9 @@ it("restores shared windows and refuses commands when a second session starts", 
 
 	await first.emit("session_shutdown", "quit");
 	await second.emit("input");
-	assert.equal(shared.contextWindow, 64_000);
-	await second.command("off");
-	assert.equal(shared.contextWindow, 200_000);
+	assert.equal(distinct.contextWindow, 64_000);
+	await second.command("max");
+	assert.deepEqual([distinct.contextWindow, second.model.contextWindow], [400_000, 1_000_000]);
 });
 
 it("follows branch history across tree navigation, fork, reload, new and resume", async (t) => {
@@ -170,7 +185,11 @@ it("uses only own per-model overrides and clamps them with Pi's compaction setti
 		models: { "claude-test": 100, short: "invalid" },
 	}));
 	writeFileSync(join(session.cwd, ".pi", "settings.json"), JSON.stringify({
-		compaction: { reserveTokens: 20_000, modelOverrides: { "test/claude-test": { reserveTokens: 30_000 } } },
+		compaction: {
+			reserveTokens: 20_000,
+			keepRecentTokens: "invalid",
+			modelOverrides: { "test/claude-test": { reserveTokens: 30_000 } },
+		},
 	}));
 	await session.start();
 	assert.deepEqual(session.windows(), [60_000, 400_000, 1_000_000]);

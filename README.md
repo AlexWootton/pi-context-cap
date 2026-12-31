@@ -167,11 +167,13 @@ All of these are one-file config changes.
 
 **Does not:**
 - Replace or duplicate pi's compaction logic.
-- Touch token billing, API requests, or the messages array.
+- Change token prices or edit conversation messages.
 - Apply any configured cap if `matchPatterns` is empty and `models` has no entries.
 - Prevent a *single* turn from crossing the cap if that turn's new content exceeds the reserve buffer — see **Caveats**.
 
 ## Caveats
+
+Pi uses the reported window to limit request output tokens. A lower cap reduces the output budget when the available context is the limiting factor.
 
 Pi's compaction trigger checks the **previous assistant's** reported input-token usage. So if one turn adds more than `reserveTokens` (default ~16k tokens) of fresh content — say, three large file reads plus a long bash dump — the next request may be sent with more input tokens than the cap despite this extension being active.
 

@@ -85,9 +85,23 @@ describe("applyCaps", () => {
 		assert.equal(nativeWindow(model), 400_000);
 	});
 
+	it("does not apply any caps if a later reserve lookup fails", () => {
+		const models = [claude(), gpt(400_000)];
+		assert.throws(() => applyCaps(models, CONFIG, {
+			sessionCap: { tokens: 128_000 },
+			reserveTokens(model) {
+				if (model.id === "gpt") throw new Error("invalid reserve");
+				return 16_384;
+			},
+		}), /invalid reserve/);
+		assert.deepEqual(models.map((model) => model.contextWindow), [1_000_000, 400_000]);
+	});
+
 	it("skips models without a positive window", () => {
-		const models = [{ ...claude(0), id: "claude-zero" }, { ...claude(), id: "claude-missing", contextWindow: undefined }];
+		applyCaps([claude()], CONFIG);
+		const models = [claude(0), { ...claude(), contextWindow: undefined }];
 		assert.equal(applyCaps(models, DEFAULT_CONFIG), 0);
+		assert.deepEqual(models.map((model) => model.contextWindow), [0, undefined]);
 	});
 });
 

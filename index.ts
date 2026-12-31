@@ -95,11 +95,9 @@ export default function (pi: ExtensionAPI) {
 
 	function apply(ctx: ExtensionContext): number {
 		if (!isOnlySession()) return 0;
-		const options = { sessionCap, reserveTokens };
-		const cappedCount = applyCaps(ctx.modelRegistry.getAll(), cfg, options);
-		// The active session model can be a copy of its registry entry.
-		if (ctx.model) applyCaps([ctx.model], cfg, options);
-		return cappedCount;
+		const models = ctx.modelRegistry.getAll();
+		// The active session model can be a copy of its registry entry, so resolve both in one pass.
+		return applyCaps(ctx.model ? [...models, ctx.model] : models, cfg, { sessionCap, reserveTokens });
 	}
 
 	function isOnlySession(): boolean {
@@ -123,7 +121,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function reserveTokens(model: { provider: string; id: string }): number {
-		return settings.getCompactionSettings(model).reserveTokens;
+		return settings.getCompactionReserveTokens(model);
 	}
 }
 
