@@ -84,7 +84,7 @@ it("lowers, raises and clears caps on a spread copy and tracks native windows pe
 	}
 });
 
-it("uses fresh registry metadata when max follows a model refresh", async (t) => {
+it("preserves fresh and copied windows when the registry refreshes before the active model", async (t) => {
 	const original = model();
 	const models = [original];
 	const session = harness(t, { models });
@@ -93,9 +93,14 @@ it("uses fresh registry metadata when max follows a model refresh", async (t) =>
 
 	const refreshed = { ...original, contextWindow: 400_000 };
 	models[0] = refreshed;
-	session.model = refreshed;
 	await session.command("max");
-	assert.equal(refreshed.contextWindow, 400_000);
+	assert.deepEqual([refreshed.contextWindow, original.contextWindow], [400_000, 1_000_000]);
+
+	await session.command("50%");
+	assert.deepEqual([refreshed.contextWindow, original.contextWindow], [200_000, 500_000]);
+	session.model = { ...refreshed };
+	await session.command("max");
+	assert.deepEqual([refreshed.contextWindow, session.model.contextWindow], [400_000, 400_000]);
 });
 
 it("restores shared windows and refuses commands when a second session starts", async (t) => {

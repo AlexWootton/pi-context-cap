@@ -45,7 +45,7 @@ interface Window {
 	applied: number;
 }
 interface WindowState {
-	/** Last window applied per provider/id, used to recognize copies of a capped model. */
+	/** Latest batch's caps keyed by model and applied window, for recognizing copies. */
 	known: Map<string, Window>;
 	/** Windows this extension wrote to specific model objects. */
 	capped: Map<CappableModel, Window>;
@@ -65,7 +65,10 @@ export function applyCaps(models: Iterable<CappableModel>, cfg: CapConfig, optio
 		return [{ model, window: { native, applied: clampCap(requested, native, options.reserveTokens?.(model)) } }];
 	});
 	for (const { model, window } of updates) setWindow(model, window);
-	return new Set(updates.filter(({ window }) => window.applied < window.native).map(({ model }) => modelKey(model))).size;
+	knownWindows.clear();
+	const capped = updates.filter(({ window }) => window.applied < window.native);
+	for (const { model, window } of capped) knownWindows.set(copyKey(model, window.applied), window);
+	return new Set(capped.map(({ model }) => modelKey(model))).size;
 }
 
 /** Restores native windows on tracked models and on copies of them; other objects keep their own windows. */
@@ -125,15 +128,18 @@ export function formatTokens(tokens: number): string {
 
 function setWindow(model: CappableModel, window: Window): void {
 	model.contextWindow = window.applied;
-	knownWindows.set(modelKey(model), window);
 	if (window.applied < window.native) cappedWindows.set(model, window);
 	else cappedWindows.delete(model);
 }
 
 function lastAppliedWindow(model: CappableModel): Window | undefined {
 	// Without an object record, only a matching cap is evidence of a copy.
-	const window = cappedWindows.get(model) ?? knownWindows.get(modelKey(model));
+	const window = cappedWindows.get(model) ?? knownWindows.get(copyKey(model, model.contextWindow));
 	return window?.applied === model.contextWindow ? window : undefined;
+}
+
+function copyKey(model: CappableModel, applied: CappableModel["contextWindow"]): string {
+	return `${modelKey(model)}@${applied}`;
 }
 
 function modelKey(model: CappableModel): string {
