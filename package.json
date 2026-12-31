@@ -29,6 +29,6 @@
 	},
 	"files": ["index.ts", "caps.ts", "README.md", "LICENSE"],
 	"peerDependencies": {
-		"@mariozechner/pi-coding-agent": "*"
+		"@earendil-works/pi-coding-agent": ">=1.11.0"
 	}
 }

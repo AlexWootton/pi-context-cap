@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import {
 	applyCaps,
 	type CapConfig,
@@ -8,15 +8,22 @@ import {
 	nativeWindow,
 	parseCapCommand,
 	parseSessionCap,
+	restoreWindows,
 } from "../caps.ts";
 
 const CONFIG: CapConfig = { cap: 200_000, appliesOver: 200_000, matchPatterns: ["claude"], models: {} };
 
 function claude(contextWindow = 1_000_000) {
-	return { id: "claude-opus", contextWindow };
+	return { provider: "anthropic", id: "claude-opus", contextWindow };
+}
+
+function gpt(contextWindow: number) {
+	return { provider: "openai", id: "gpt", contextWindow };
 }
 
 describe("applyCaps", () => {
+	afterEach(() => restoreWindows());
+
 	it("applies the configured cap to matching models", () => {
 		const model = claude();
 		assert.equal(applyCaps([model], CONFIG), 1);
@@ -24,7 +31,7 @@ describe("applyCaps", () => {
 	});
 
 	it("leaves non-matching models unchanged", () => {
-		const model = { id: "gpt", contextWindow: 1_000_000 };
+		const model = { ...gpt(1_000_000), id: "gpt-nonmatching" };
 		assert.equal(applyCaps([model], CONFIG), 0);
 		assert.equal(model.contextWindow, 1_000_000);
 	});
@@ -36,50 +43,51 @@ describe("applyCaps", () => {
 	});
 
 	it("lets a token session cap override config for every model", () => {
-		const models = [claude(), { id: "gpt", contextWindow: 400_000 }];
-		applyCaps(models, CONFIG, { tokens: 128_000 });
+		const models = [claude(), gpt(400_000)];
+		applyCaps(models, CONFIG, { sessionCap: { tokens: 128_000 } });
 		assert.deepEqual(models.map((m) => m.contextWindow), [128_000, 128_000]);
 	});
 
 	it("scales a percent session cap by each native window", () => {
-		const models = [claude(), { id: "gpt", contextWindow: 400_000 }];
+		const models = [claude(), gpt(400_000)];
 		applyCaps(models, CONFIG);
-		applyCaps(models, CONFIG, { percent: 50 });
+		applyCaps(models, CONFIG, { sessionCap: { percent: 50 } });
 		assert.deepEqual(models.map((m) => m.contextWindow), [500_000, 200_000]);
 	});
 
 	it("raises a session cap above config up to the native window", () => {
 		const model = claude();
 		applyCaps([model], CONFIG);
-		applyCaps([model], CONFIG, { tokens: 500_000 });
+		applyCaps([model], CONFIG, { sessionCap: { tokens: 500_000 } });
 		assert.equal(model.contextWindow, 500_000);
-		applyCaps([model], CONFIG, { tokens: 2_000_000 });
+		applyCaps([model], CONFIG, { sessionCap: { tokens: 2_000_000 } });
 		assert.equal(model.contextWindow, 1_000_000);
 	});
 
 	it("restores native windows for a 100 percent session cap", () => {
-		const models = [claude(), { id: "claude-sonnet", contextWindow: 1_000_000 }];
+		const models = [claude(), { ...claude(), id: "claude-sonnet" }];
 		applyCaps(models, { ...CONFIG, models: { "claude-sonnet": 100_000 } });
-		assert.equal(applyCaps(models, CONFIG, { percent: 100 }), 0);
+		assert.equal(applyCaps(models, CONFIG, { sessionCap: { percent: 100 } }), 0);
 		assert.deepEqual(models.map((m) => m.contextWindow), [1_000_000, 1_000_000]);
 	});
 
 	it("restores the configured cap when the session cap clears", () => {
 		const model = claude();
-		applyCaps([model], CONFIG, { tokens: 100_000 });
+		applyCaps([model], CONFIG, { sessionCap: { tokens: 100_000 } });
 		applyCaps([model], CONFIG);
 		assert.equal(model.contextWindow, 200_000);
 	});
 
 	it("treats an externally replaced window as the new native window", () => {
-		const model = claude();
+		const model = { ...claude(), id: "claude-alias" };
 		applyCaps([model], CONFIG);
 		model.contextWindow = 400_000;
 		assert.equal(nativeWindow(model), 400_000);
 	});
 
 	it("skips models without a positive window", () => {
-		assert.equal(applyCaps([{ id: "claude", contextWindow: 0 }, { id: "claude" }], DEFAULT_CONFIG), 0);
+		const models = [{ ...claude(0), id: "claude-zero" }, { ...claude(), id: "claude-missing", contextWindow: undefined }];
+		assert.equal(applyCaps(models, DEFAULT_CONFIG), 0);
 	});
 });
 
@@ -108,7 +116,7 @@ describe("parseSessionCap", () => {
 		);
 	});
 
-	it("rejects percent above 100", () => assert.throws(() => parseSessionCap("150%"), /at most 100%/));
+	it("clamps percent above 100", () => assert.deepEqual(parseSessionCap("150%"), { percent: 100 }));
 	it("rejects invalid input", () => assert.throws(() => parseSessionCap("lots"), /invalid cap/));
 	it("rejects zero", () => assert.throws(() => parseSessionCap("0"), /greater than zero/));
 });

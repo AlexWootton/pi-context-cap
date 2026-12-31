@@ -1,48 +1,45 @@
-/**
- * pi-context-cap
- *
- * Caps the reported `contextWindow` on selected models so pi's built-in
- * auto-compaction fires earlier than the model's native limit. No custom
- * compaction logic: pi's `contextTokens > contextWindow - reserveTokens`
- * trigger does the work.
- *
- * Config: ~/.pi/agent/extensions/context-cap.json, then
- * <cwd>/.pi/extensions/context-cap.json. `/context-cap <tokens|percent>` sets a
- * session-local cap that overrides config for every model in this session.
- */
-
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@mariozechner/pi-coding-agent";
+import {
+	CONFIG_DIR_NAME,
+	getAgentDir,
+	SettingsManager,
+	type ExtensionAPI,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import {
 	applyCaps,
 	type CapConfig,
+	clampCap,
 	DEFAULT_CONFIG,
 	formatSessionCap,
 	formatTokens,
+	MAX_PERCENT,
 	nativeWindow,
 	parseCapCommand,
-	resolveCap,
+	resolveConfiguredCap,
+	restoreWindows,
 	type SessionCap,
 } from "./caps.ts";
 
 const ENTRY_TYPE = "context-cap";
 const COMPLETIONS = ["status", "off", "max", "50", "75", "128k", "200k", "272k", "400k", "500k", "1m"];
 
-type SessionCapEntry = Partial<{ tokens: number; percent: number }>;
+const LIVE_SESSIONS = Symbol.for("pi-context-cap.live-sessions");
+const liveSessions = ((globalThis as { [LIVE_SESSIONS]?: Set<symbol> })[LIVE_SESSIONS] ??= new Set());
+const ISOLATION_NOTICE = "context caps require one live Pi session per process; use a separate process";
 
 export default function (pi: ExtensionAPI) {
+	const session = Symbol();
 	let cfg: CapConfig = DEFAULT_CONFIG;
+	let settings: SettingsManager;
 	let sessionCap: SessionCap | undefined;
 
-	pi.on("session_start", async (_event, ctx) => {
-		cfg = loadConfig(ctx.cwd);
-		sessionCap = restoreSessionCap(ctx);
-		const cappedCount = apply(ctx);
-		if (cappedCount > 0) ctx.ui.notify(`context-cap: ${describeActiveCap()} (${cappedCount} model(s))`, "info");
+	pi.on("session_start", (_event, ctx) => startSession(ctx));
+	pi.on("session_shutdown", () => {
+		if (liveSessions.delete(session) && liveSessions.size === 0) restoreWindows();
 	});
-
-	pi.on("session_tree", async (_event, ctx) => {
+	pi.on("session_tree", (_event, ctx) => {
 		sessionCap = restoreSessionCap(ctx);
 		apply(ctx);
 	});
@@ -69,66 +66,86 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	function startSession(ctx: ExtensionContext): void {
+		cfg = loadConfig(ctx.cwd);
+		settings = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: ctx.isProjectTrusted() });
+		sessionCap = restoreSessionCap(ctx);
+		liveSessions.add(session);
+		if (!isOnlySession()) {
+			const models = ctx.modelRegistry.getAll();
+			restoreWindows(ctx.model ? [...models, ctx.model] : models);
+			ctx.ui.notify(`context-cap: ${ISOLATION_NOTICE}`, "warning");
+			return;
+		}
+		const cappedCount = apply(ctx);
+		if (cappedCount > 0) ctx.ui.notify(`context-cap: ${describeActiveCap()} (${cappedCount} model(s))`, "info");
+	}
+
 	function runCommand(args: string, ctx: ExtensionContext): void {
+		if (!isOnlySession()) throw new Error(ISOLATION_NOTICE);
 		const command = parseCapCommand(args);
 		if (command.kind !== "status") {
-			sessionCap = command.kind === "set" ? command.cap : undefined;
-			pi.appendEntry<SessionCapEntry>(ENTRY_TYPE, sessionCap ?? {});
+			const nextCap = command.kind === "set" ? command.cap : undefined;
+			pi.appendEntry(ENTRY_TYPE, nextCap ?? {});
+			sessionCap = nextCap;
 		}
 		apply(ctx);
 		ctx.ui.notify(`context-cap: ${describeStatus(ctx)}`, "info");
 	}
 
 	function apply(ctx: ExtensionContext): number {
-		const cappedCount = applyCaps(ctx.modelRegistry.getAll(), cfg, sessionCap);
+		if (!isOnlySession()) return 0;
+		const options = { sessionCap, reserveTokens };
+		const cappedCount = applyCaps(ctx.modelRegistry.getAll(), cfg, options);
 		// The active session model can be a copy of its registry entry.
-		if (ctx.model) applyCaps([ctx.model], cfg, sessionCap);
+		if (ctx.model) applyCaps([ctx.model], cfg, options);
 		return cappedCount;
 	}
 
-	function describeActiveCap(): string {
-		if (sessionCap === undefined) return `config cap ≤ ${formatTokens(cfg.cap)} tokens`;
-		return `session cap ${formatSessionCap(sessionCap)}`;
+	function isOnlySession(): boolean {
+		return liveSessions.size === 1 && liveSessions.has(session);
 	}
 
 	function describeStatus(ctx: ExtensionContext): string {
 		const model = ctx.model;
 		const native = model ? nativeWindow(model) : undefined;
 		if (!model || native === undefined) return describeActiveCap();
-		const configured = resolveCap(model.id, native, cfg);
-		const parts = [
-			describeActiveCap(),
-			`${model.id}: ${formatTokens(model.contextWindow)} / native ${formatTokens(native)}`,
-		];
-		if (sessionCap !== undefined && configured !== undefined) parts.push(`config ${formatTokens(configured)}`);
-		if (sessionCap !== undefined && "tokens" in sessionCap && sessionCap.tokens > native) {
-			parts.push("cap exceeds native window");
-		}
-		return parts.join("; ");
+		const window = `${model.id}: ${formatTokens(model.contextWindow)} / native ${formatTokens(native)}`;
+		const requested = resolveConfiguredCap(model.id, native, cfg);
+		const configured = sessionCap && requested !== undefined
+			? `; config ${formatTokens(clampCap(requested, native, reserveTokens(model)))}`
+			: "";
+		return `${describeActiveCap()}; ${window}${configured}`;
+	}
+
+	function describeActiveCap(): string {
+		return sessionCap ? `session cap ${formatSessionCap(sessionCap)}` : "configured caps";
+	}
+
+	function reserveTokens(model: { provider: string; id: string }): number {
+		return settings.getCompactionSettings(model).reserveTokens;
 	}
 }
 
 function restoreSessionCap(ctx: ExtensionContext): SessionCap | undefined {
-	const entries = ctx.sessionManager.getBranch();
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type === "custom" && entry.customType === ENTRY_TYPE) {
-			return fromEntry(entry.data as SessionCapEntry | undefined);
-		}
-	}
-	return undefined;
+	const entry = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === ENTRY_TYPE);
+	return entry?.type === "custom" ? readSessionCap(entry.data) : undefined;
 }
 
-function fromEntry(entry: SessionCapEntry | undefined): SessionCap | undefined {
-	if (entry?.tokens !== undefined) return { tokens: entry.tokens };
-	if (entry?.percent !== undefined) return { percent: entry.percent };
-	return undefined;
+function readSessionCap(entry: unknown): SessionCap | undefined {
+	if (typeof entry !== "object" || entry === null) return undefined;
+	const tokens = Object.hasOwn(entry, "tokens") && "tokens" in entry;
+	const percent = Object.hasOwn(entry, "percent") && "percent" in entry;
+	if (tokens === percent) return undefined;
+	if (tokens && typeof entry.tokens === "number" && Number.isFinite(entry.tokens)) return { tokens: entry.tokens };
+	if (percent && typeof entry.percent === "number" && Number.isFinite(entry.percent)) return { percent: entry.percent };
+	return { percent: MAX_PERCENT };
 }
 
 function loadConfig(cwd: string): CapConfig {
 	const paths = [
 		join(getAgentDir(), "extensions", "context-cap.json"),
-		join(cwd, ".pi", "extensions", "context-cap.json"),
+		join(cwd, CONFIG_DIR_NAME, "extensions", "context-cap.json"),
 	];
 
 	let cfg: CapConfig = {

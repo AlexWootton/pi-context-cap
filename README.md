@@ -27,6 +27,8 @@ Context: 182,411 / 200,000 (91%)
 
 ## Install
 
+Requires Pi 1.11.0 or later (`@earendil-works/pi-coding-agent`).
+
 ```bash
 # From npm (recommended)
 pi install npm:pi-context-cap
@@ -39,13 +41,13 @@ git clone https://github.com/AlexWootton/pi-context-cap
 pi install ./pi-context-cap
 ```
 
-**Default behavior:** any model whose `id` contains `"anthropic"` or `"claude"` and whose native `contextWindow > 200_000` is capped at exactly `200_000`. All other models are left alone.
+**Default behavior:** the extension targets 200,000 tokens for models whose `id` contains `"anthropic"` or `"claude"` and whose native window exceeds 200,000 tokens.
 
 ## Why you might want this
 
 - **Shorter working memory per turn.** Every turn pays for every token currently in context. Capping at 200k instead of 1M means each turn is billed against a smaller working set, and pi summarizes older history rather than carrying it at full fidelity.
 - **Honest `/context` meter.** A meter that fills toward 1M tells you very little; a meter that fills toward the ceiling *you chose* actually tells you when compaction is coming.
-- **Predictable pacing.** You picked the ceiling, so you know the upper bound on what a full-context turn costs. No being surprised by a 900k-token turn because you forgot how large the window was.
+- **Earlier compaction.** Set a lower threshold to summarize history before it approaches the native window.
 - **No server-side equivalent for "Opus 4.7 capped at 200k."** Anthropic's API doesn't expose a wire-level "serve this model in 200k mode" toggle — the model identifier determines the mode. If you want to *stay on 4.7/4.6* but use less of its window, this extension does that client-side.
 
 ### What this is *not*
@@ -136,7 +138,13 @@ Use `/context-cap` to change the cap for the current session without editing con
 | `/context-cap max` | Remove all caps in this session, so every model uses its native window (same as `100`). |
 | `/context-cap off` | Remove the session cap and return to the configured caps. |
 
-A session cap replaces the configured caps (`cap`, `matchPatterns`, and `models`) for every model, so it can also raise a model above its configured cap, up to its native window. The setting is saved as a custom session entry, so it survives `/reload` and resume, follows the active branch in `/tree`, and does not enter model context. Other sessions keep their own setting.
+A session cap replaces the configured caps for every model, up to each model’s native window. Pi saves the setting outside model context. It survives `/reload` and `/resume`, follows the active branch in `/tree`, and carries into `/fork` if the fork includes the cap entry. `/new` starts with the configured caps.
+
+Configured and session caps round down to whole tokens. The minimum is twice Pi’s configured `compaction.reserveTokens` (32,768 tokens by default). If the native window is smaller than the minimum, or the requested cap exceeds the native window, the model uses its native window.
+
+The command applies immediately, even while Pi is streaming. Lower the threshold before Pi’s next compaction check when the session is close to its context limit. It does not interrupt a request that is already in flight.
+
+**Use one live Pi session per process.** Pi shares built-in model objects between sessions in the same process. If the extension sees a second live session, it restores native windows, suspends all caps, and refuses `/context-cap` until one session remains. The remaining session reapplies its own cap on its next input or model event. Run concurrent sessions in separate processes, including sessions embedded through the software development kit (SDK). The extension cannot detect sessions that do not load it or that bypass Pi’s session lifecycle events.
 
 ## Other use cases
 
@@ -160,7 +168,7 @@ All of these are one-file config changes.
 **Does not:**
 - Replace or duplicate pi's compaction logic.
 - Touch token billing, API requests, or the messages array.
-- Cap any model if `matchPatterns` is empty *and* `models` has no entries (you've told it to do nothing).
+- Apply any configured cap if `matchPatterns` is empty and `models` has no entries.
 - Prevent a *single* turn from crossing the cap if that turn's new content exceeds the reserve buffer — see **Caveats**.
 
 ## Caveats

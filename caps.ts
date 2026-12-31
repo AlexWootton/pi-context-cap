@@ -10,6 +10,7 @@ export interface CapConfig {
 }
 
 export interface CappableModel {
+	provider: string;
 	id: string;
 	contextWindow?: number | null;
 }
@@ -32,53 +33,72 @@ export const DEFAULT_CONFIG: CapConfig = {
 	models: {},
 };
 
-// Shared across extension copies in one process so each sees the true native window.
-const WINDOW_STATE = Symbol.for("pi-context-cap.window-state");
-
-interface WindowState {
-	native: number;
-	applied: number;
+interface CapOptions {
+	sessionCap?: SessionCap;
+	reserveTokens?: (model: CappableModel) => number;
 }
 
-type TrackedModel = CappableModel & { [WINDOW_STATE]?: WindowState };
+const DEFAULT_RESERVE_TOKENS = 16_384;
+const WINDOW_STATE = Symbol.for("pi-context-cap.windows");
+interface WindowState {
+	native: Map<string, number>;
+	capped: Map<CappableModel, number>;
+}
+const { native: nativeWindows, capped: cappedWindows } =
+	((globalThis as { [WINDOW_STATE]?: WindowState })[WINDOW_STATE] ??= { native: new Map(), capped: new Map() });
 
-/** Applies caps to models in place and returns how many are below their native window. */
-export function applyCaps(models: Iterable<CappableModel>, cfg: CapConfig, sessionCap?: SessionCap): number {
+/** Applies caps in place and returns how many models are below their native window. */
+export function applyCaps(models: Iterable<CappableModel>, cfg: CapConfig, options: CapOptions = {}): number {
 	let cappedCount = 0;
 	for (const model of models) {
 		const native = nativeWindow(model);
 		if (native === undefined) continue;
-		const cap = resolveCap(model.id, native, cfg, sessionCap);
-		const applied = cap === undefined ? native : Math.min(native, cap);
-		setWindow(model, native, applied);
-		if (applied < native) cappedCount++;
+		nativeWindows.set(modelKey(model), native);
+		const requested = options.sessionCap
+			? sessionCapTokens(options.sessionCap, native)
+			: resolveConfiguredCap(model.id, native, cfg);
+		const applied = clampCap(requested, native, options.reserveTokens?.(model));
+		model.contextWindow = applied;
+		if (applied < native) {
+			cappedWindows.set(model, applied);
+			cappedCount++;
+		} else {
+			cappedWindows.delete(model);
+		}
 	}
 	return cappedCount;
 }
 
-export function resolveCap(
-	modelId: string,
-	native: number,
-	cfg: CapConfig,
-	sessionCap?: SessionCap,
-): number | undefined {
-	if (sessionCap !== undefined) return sessionCapTokens(sessionCap, native);
-	const perModelCap = cfg.models[modelId];
-	if (perModelCap !== undefined) return perModelCap;
-	const overThresholds = native > cfg.appliesOver && native > cfg.cap;
-	return overThresholds && matchesPatterns(modelId, cfg.matchPatterns) ? cfg.cap : undefined;
-}
-
-export function sessionCapTokens(cap: SessionCap, native: number): number {
-	return "tokens" in cap ? cap.tokens : Math.max(1, Math.floor((native * cap.percent) / MAX_PERCENT));
+export function restoreWindows(models: Iterable<CappableModel> = []): void {
+	for (const [model, applied] of cappedWindows) {
+		const native = nativeWindow(model);
+		if (native === undefined) continue;
+		nativeWindows.set(modelKey(model), native);
+		if (model.contextWindow === applied) model.contextWindow = native;
+	}
+	cappedWindows.clear();
+	for (const model of models) {
+		const native = nativeWindows.get(modelKey(model));
+		if (native !== undefined) model.contextWindow = native;
+	}
 }
 
 export function nativeWindow(model: CappableModel): number | undefined {
-	const current = model.contextWindow;
-	if (current == null || current <= 0) return undefined;
-	const state = (model as TrackedModel)[WINDOW_STATE];
-	// A different current value means another writer (for example an alias mirror) replaced it.
-	return state && state.applied === current ? state.native : current;
+	const current = Math.floor(model.contextWindow ?? 0);
+	const applied = cappedWindows.get(model);
+	// Only a known object can tell us another writer changed its window.
+	if (applied !== undefined && applied !== model.contextWindow && isValidWindow(current)) return current;
+	return nativeWindows.get(modelKey(model)) ?? (isValidWindow(current) ? current : undefined);
+}
+
+export function resolveConfiguredCap(modelId: string, native: number, cfg: CapConfig): number | undefined {
+	if (Object.hasOwn(cfg.models, modelId)) return cfg.models[modelId];
+	return native > cfg.appliesOver && matchesPatterns(modelId, cfg.matchPatterns) ? cfg.cap : undefined;
+}
+
+export function clampCap(requested: number | undefined, native: number, reserveTokens = DEFAULT_RESERVE_TOKENS): number {
+	if (typeof requested !== "number" || !Number.isFinite(requested)) return native;
+	return Math.min(native, Math.max(1, 2 * reserveTokens, Math.floor(requested)));
 }
 
 export function parseCapCommand(args: string): CapCommand {
@@ -96,9 +116,10 @@ export function parseSessionCap(input: string): SessionCap {
 	const value = Number(match[1]);
 	const unit = match[2];
 	if (value <= 0) throw new Error("cap must be greater than zero");
-	if (unit === "%" || (unit === "" && value <= MAX_PERCENT)) return { percent: parsePercent(value) };
+	if (unit === "%" || (unit === "" && value <= MAX_PERCENT)) return { percent: Math.min(value, MAX_PERCENT) };
 	const multiplier = unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1;
-	return { tokens: Math.round(value * multiplier) };
+	const tokens = value * multiplier;
+	return tokens <= Number.MAX_SAFE_INTEGER ? { tokens } : { percent: MAX_PERCENT };
 }
 
 export function formatSessionCap(cap: SessionCap): string {
@@ -110,22 +131,19 @@ export function formatTokens(tokens: number): string {
 	return tokens.toLocaleString("en-US");
 }
 
-function parsePercent(value: number): number {
-	if (value > MAX_PERCENT) throw new Error(`percent cap must be at most ${MAX_PERCENT}%`);
-	return value;
+function modelKey(model: CappableModel): string {
+	return `${model.provider}/${model.id}`;
+}
+
+function isValidWindow(window: number): boolean {
+	return Number.isSafeInteger(window) && window > 0;
+}
+
+function sessionCapTokens(cap: SessionCap, native: number): number {
+	return "tokens" in cap ? cap.tokens : (cap.percent / MAX_PERCENT) * native;
 }
 
 function matchesPatterns(modelId: string, patterns: string[]): boolean {
 	const id = modelId.toLowerCase();
 	return patterns.some((p) => p === "*" || id.includes(p.toLowerCase()));
-}
-
-function setWindow(model: CappableModel, native: number, applied: number): void {
-	model.contextWindow = applied;
-	Object.defineProperty(model, WINDOW_STATE, {
-		value: { native, applied },
-		configurable: true,
-		enumerable: false,
-		writable: true,
-	});
 }
