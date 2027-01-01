@@ -196,7 +196,10 @@ function applyConfiguredCap(model: Model, cfg: CapConfig, warn: Warn): boolean {
 	}
 	const cap = getConfiguredCap(model.id, window, cfg);
 	if (cap === undefined) return false;
-	warnIfBelowReserve(cap, warn);
+	if (cap <= DEFAULT_RESERVE_TOKENS) {
+		// A custom reserve may be smaller; do not silently override valid user config.
+		warn(`cap ${cap} is at or below Pi's default compaction reserve (${DEFAULT_RESERVE_TOKENS}); check your configured reserveTokens and keepRecentTokens`);
+	}
 	return writeCap(model, cap, warn);
 }
 
@@ -204,12 +207,6 @@ function applyConfiguredCap(model: Model, cfg: CapConfig, warn: Warn): boolean {
 function applySessionCap(model: Model, cap: caps.SessionCap, warn: Warn): boolean {
 	const native = caps.nativeWindow(model);
 	return native !== undefined && writeCap(model, caps.sessionWindow(cap, native), warn);
-}
-
-function warnIfBelowReserve(cap: number, warn: Warn): void {
-	if (cap > DEFAULT_RESERVE_TOKENS) return;
-	// A custom reserve may be smaller; do not silently override valid user config.
-	warn(`cap ${cap} is at or below Pi's default compaction reserve (${DEFAULT_RESERVE_TOKENS}); check your configured reserveTokens and keepRecentTokens`);
 }
 
 function writeCap(model: Model, cap: number, warn: Warn): boolean {
@@ -334,10 +331,6 @@ export default function (pi: ExtensionAPI) {
 			const next = command.kind === "set" ? command.cap : undefined;
 			pi.appendEntry(ENTRY_TYPE, next ?? {});
 			setSessionCap(next, ctx, warning(ctx));
-			// Session caps reach every registry model; only a lowered active window is worth a warning.
-			const window = ctx.model?.contextWindow;
-			const native = ctx.model && caps.nativeWindow(ctx.model);
-			if (next && window && native && window < native) warnIfBelowReserve(window, warning(ctx));
 		}
 		ctx.ui.notify(`context-cap: ${describeStatus(ctx)}`, "info");
 	}

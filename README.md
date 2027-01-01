@@ -140,7 +140,7 @@ Use `/context-cap` to change the cap for the current session without editing con
 
 A session cap replaces the configured caps for every model, up to each model’s native window. Pi saves the setting outside model context. It survives `/reload` and `/resume`, follows the active branch in `/tree`, and carries into `/fork` if the fork includes the cap entry. `/new` starts with the configured caps.
 
-Session caps round down to whole tokens, between 1 and each model's native window. Like configured caps, a cap at or below Pi's default 16,384-token reserve produces a warning but is applied as set.
+Session caps round down to whole tokens and stay between 32,768 tokens (twice Pi's default compaction reserve) and each model's native window. Smaller requests are raised to that minimum, and models whose native window is smaller keep it.
 
 The command applies immediately, even while Pi is streaming, so you can lower the threshold before Pi’s next compaction check when a session is close to its context limit. It does not interrupt a request already in flight. This is the only write the extension makes while Pi is streaming.
 

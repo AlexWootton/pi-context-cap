@@ -50,12 +50,13 @@ describe("writeWindow and nativeWindow", () => {
 });
 
 describe("sessionWindow", () => {
-	it("truncates tokens to whole tokens within [1, native]", () => {
-		assert.deepEqual([0.1, 50_000.9, 2_000_000, Infinity].map((tokens) => sessionWindow({ tokens }, 1_000_000)), [1, 50_000, 1_000_000, 1_000_000]);
+	it("rounds tokens down within [the minimum window, native]", () => {
+		assert.deepEqual([0.1, 50_000.9, 2_000_000, Infinity].map((tokens) => sessionWindow({ tokens }, 1_000_000)), [32_768, 50_000, 1_000_000, 1_000_000]);
 	});
 
-	it("scales percent by the native window", () => {
-		assert.deepEqual([50, 100, 0.0001].map((percent) => sessionWindow({ percent }, 400_000)), [200_000, 400_000, 1]);
+	it("scales percent by the native window, keeping small natives native", () => {
+		assert.deepEqual([50, 100, 0.0001].map((percent) => sessionWindow({ percent }, 400_000)), [200_000, 400_000, 32_768]);
+		assert.equal(sessionWindow({ percent: 50 }, 4_096), 4_096);
 	});
 });
 

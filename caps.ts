@@ -15,6 +15,9 @@ export type CapCommand =
 /** Bare numbers up to this value are percentages; larger numbers are tokens. */
 export const MAX_PERCENT = 100;
 
+/** Smallest session window: twice Pi's default compaction reserve, so compaction keeps a usable threshold. */
+export const MIN_SESSION_WINDOW = 2 * 16_384;
+
 interface Window {
 	native: number;
 	applied: number;
@@ -59,10 +62,10 @@ export function nativeWindow(model: CappableModel): number | undefined {
 	return lastWritten(model)?.native ?? (typeof current === "number" && current > 0 ? current : undefined);
 }
 
-/** Truncates a session cap to whole tokens within [1, native]. */
+/** Rounds a session cap down to whole tokens within [MIN_SESSION_WINDOW, native]; smaller natives stay native. */
 export function sessionWindow(cap: SessionCap, native: number): number {
 	const requested = "tokens" in cap ? cap.tokens : (cap.percent / MAX_PERCENT) * native;
-	return Number.isFinite(requested) ? Math.min(native, Math.max(1, Math.floor(requested))) : native;
+	return Number.isFinite(requested) ? Math.min(native, Math.max(MIN_SESSION_WINDOW, Math.floor(requested))) : native;
 }
 
 export function parseCapCommand(args: string): CapCommand {

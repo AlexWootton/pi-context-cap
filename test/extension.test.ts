@@ -22,12 +22,12 @@ it("does not apply or persist invalid command syntax", async (t) => {
 	}
 });
 
-it("truncates low, fractional and oversized command caps without storing non-finite numbers", async (t) => {
+it("raises low, truncates fractional and clamps oversized command caps without storing non-finite numbers", async (t) => {
 	const session = harness(t, { models: [model(), model("small", 24_000)] });
 	await session.start();
 	for (const [input, windows] of [
-		["0.0001k", [1, 1]],
-		["101", [101, 101]],
+		["0.0001k", [32_768, 24_000]],
+		["101", [32_768, 24_000]],
 		["50.0009k", [50_000, 24_000]],
 		["2m", [1_000_000, 24_000]],
 		["150%", [1_000_000, 24_000]],
@@ -37,19 +37,22 @@ it("truncates low, fractional and oversized command caps without storing non-fin
 		assert.equal(session.notices.at(-1)?.level, "info", input);
 		assert.deepEqual(session.windows(), windows, input);
 	}
-	assert(session.notices.some((n) => /default compaction reserve/.test(n.message)));
+	assert(!session.notices.some((n) => /compaction reserve/.test(n.message)));
 	assert.deepEqual(session.entries().at(-1)?.data, { percent: 100 });
 });
 
-it("warns about a small session cap only for the active model's lowered window", async (t) => {
-	const session = harness(t, { models: [model(), model("tiny", 4_096), model("small", 32_768)] });
+it("keeps small native windows and never warns about session caps", async (t) => {
+	const session = harness(t, { models: [model(), model("tiny", 4_096), model("small", 40_000)] });
 	await session.start();
-	await session.command("max");
-	await session.command("50");
-	assert.deepEqual(session.windows(), [500_000, 2_048, 16_384]);
-	assert(!session.notices.some((n) => /compaction reserve/.test(n.message)));
-	await session.command("1%");
-	assert.match(session.notices.find((n) => n.level === "warning")?.message ?? "", /cap 10000 is at or below/);
+	for (const [input, windows] of [
+		["max", [1_000_000, 4_096, 40_000]],
+		["50", [500_000, 4_096, 32_768]],
+		["1%", [32_768, 4_096, 32_768]],
+	] as const) {
+		await session.command(input);
+		assert.deepEqual(session.windows(), windows, input);
+	}
+	assert(!session.notices.some((n) => n.level === "warning"));
 });
 
 it("truncates malformed and oversized persisted entries and does not rewrite them", async (t) => {
@@ -66,7 +69,7 @@ it("truncates malformed and oversized persisted entries and does not rewrite the
 		[{ percent: Infinity }, 1_000_000],
 		[{ tokens: 0 }, 1_000_000],
 		[{ percent: -25 }, 1_000_000],
-		[{ percent: 1.25 }, 12_500],
+		[{ percent: 1.25 }, 32_768],
 		[{ tokens: 50_000.9 }, 50_000],
 		[{ tokens: 2_000_000 }, 1_000_000],
 		[{ percent: 110 }, 1_000_000],
@@ -206,7 +209,7 @@ it("uses only own per-model overrides and warns, without overriding, on caps bel
 	assert.deepEqual(session.windows(), [100, 400_000, 1_000_000]);
 	assert(session.notices.some((n) => n.level === "warning" && /default compaction reserve/.test(n.message)));
 	await session.command("101");
-	assert.deepEqual(session.windows(), [101, 101, 101]);
+	assert.deepEqual(session.windows(), [32_768, 32_768, 32_768]);
 	await session.command("off");
 	assert.deepEqual(session.windows(), [100, 400_000, 1_000_000]);
 });
