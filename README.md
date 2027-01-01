@@ -27,6 +27,8 @@ Context: 182,411 / 200,000 (91%)
 
 ## Install
 
+Requires Pi 0.73.1 or later.
+
 ```bash
 # From npm (recommended)
 pi install npm:pi-context-cap
@@ -124,6 +126,26 @@ All keys are optional. Values shown are the defaults. `cap` and each `models` en
 
 Model IDs match `model.id` exactly; run `pi --list-models` to see them. Unknown IDs in `models` are silently ignored.
 
+## Session-local cap
+
+Use `/context-cap` to change the cap for the current session without editing config:
+
+| Command | Effect |
+|---|---|
+| `/context-cap` or `/context-cap status` | Show the active cap and the current model's effective and native window. |
+| `/context-cap 128k` | Cap every model at 128,000 tokens in this session. Accepts `200000`, `200,000`, `200k`, `1.5m`. |
+| `/context-cap 50` | Cap every model at 50% of its native window. A bare number up to 100, or any number with `%`, is a percentage. |
+| `/context-cap max` | Remove all caps in this session, so every model uses its native window (same as `100`). |
+| `/context-cap off` | Remove the session cap and return to the configured caps. |
+
+A session cap replaces the configured caps for every model, up to each model’s native window. Pi saves the setting outside model context. It survives `/reload` and `/resume`, follows the active branch in `/tree`, and carries into `/fork` if the fork includes the cap entry. `/new` starts with the configured caps.
+
+Session caps round down to whole tokens and stay between 32,768 tokens (twice Pi's default compaction reserve) and each model's native window. Smaller requests are raised to that minimum, and models whose native window is smaller keep it.
+
+The command applies immediately, even while Pi is streaming, so you can lower the threshold before Pi’s next compaction check when a session is close to its context limit. It does not interrupt a request already in flight. This is the only write the extension makes while Pi is streaming.
+
+**Use one live Pi session per process for session caps.** Pi shares model objects between sessions in the same process. If the extension sees a second live session while a session cap is active, it restores native windows, falls back to configured caps, and refuses `/context-cap` until one session remains.
+
 ## Other use cases
 
 The mechanism is general:
@@ -140,6 +162,7 @@ All of these are one-file config changes.
 - Cap `contextWindow` on matching models so pi's built-in auto-compaction fires at the cap point.
 - Emit a `capped N model(s)` notification when a cap is applied on session start.
 - Reapply the cap to the selected model and its registry entry after model selection or before an idle prompt.
+- Let `/context-cap` set a cap for the current session only.
 - Work with all of pi's compaction machinery (including `session_before_compact` hooks, manual `/compact`, and compaction error recovery) without modification.
 - Apply project config on top of global config.
 
@@ -151,6 +174,8 @@ All of these are one-file config changes.
 
 ## Caveats
 
+Pi uses the reported window to limit request output tokens. A lower cap reduces the output budget when the available context is the limiting factor.
+
 Pi's compaction machinery checks reported or estimated context usage at particular boundaries. A large amount of fresh content (such as tool output or a pasted document) can still send a request above the configured cap. For a more conservative buffer:
 
 - Set `cap` below your target (e.g. `180000` instead of 200k).
@@ -160,7 +185,7 @@ Neither adjustment guarantees a hard token or cost ceiling. Compaction must also
 
 ### Model metadata and process scope
 
-The extension only lowers a reported positive window; it never guesses or restores a larger native window from an already mutated model. Restart the Pi process after changing caps or removing exceptions, especially if you want to raise or remove an existing cap. A reload cannot reliably reconstruct a previously overwritten window.
+The extension only lowers a reported positive window; it never guesses or restores a larger native window from an already mutated model. Restart the Pi process after changing caps or removing exceptions, especially if you want to raise or remove an existing cap. A reload cannot reliably reconstruct a previously overwritten window. Session caps are the exception within one process: the extension records each native window before its first write, so `/context-cap max` and `/context-cap off` can restore it.
 
 Separate Pi processes have independent model metadata. Embedded SDK sessions in the same process can share model objects, even through separate registries, so this extension does not provide session isolation in that situation. Avoid conflicting cap policies in a shared process until Pi supplies a session-local mechanism. Other extensions that write model metadata can also interact with this extension.
 
@@ -208,7 +233,7 @@ Removing the extension and restarting the Pi process restores fresh model metada
 
 ## Development tests
 
-Run `node --test test/context-cap.test.mjs` with Node 24. The tests run the extension entry point against an isolated Pi API/config fixture; no provider requests or live Pi session are used. They do not replace full integration testing against a real Pi release.
+Run `npm test` with Node 24. The tests run the extension entry point against an isolated Pi API/config fixture; no provider requests or live Pi session are used. They do not replace full integration testing against a real Pi release.
 
 ## License
 

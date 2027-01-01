@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { posix } from "node:path";
 import { test } from "node:test";
+import * as caps from "../caps.ts";
 
 // Test the actual extension body with only the Pi import and filesystem
 // dependencies substituted. No third-party package is installed or loaded.
@@ -13,6 +14,7 @@ const imports = [
 	/^import \{ existsSync, readFileSync \} from "node:fs";$/m,
 	/^import \{ join \} from "node:path";$/m,
 	/^import \{ getAgentDir,[^\n]+ from "@mariozechner\/pi-coding-agent";$/m,
+	/^import \* as caps from "\.\/caps\.ts";$/m,
 ];
 function makeExtension(files) {
 	let body = source;
@@ -23,11 +25,12 @@ function makeExtension(files) {
 	assert.match(body, /export default function \(pi: ExtensionAPI\)/);
 	body = body.replace("export default function (pi: ExtensionAPI)", "function extension(pi: ExtensionAPI)");
 	const js = stripTypeScriptTypes(body);
-	return new Function("existsSync", "readFileSync", "join", "getAgentDir", '"use strict";\n' + js + "\nreturn extension;")(
+	return new Function("existsSync", "readFileSync", "join", "getAgentDir", "caps", '"use strict";\n' + js + "\nreturn extension;")(
 		(path) => files.has(path),
 		(path) => { const value = files.get(path); if (value instanceof Error) throw value; return value; },
 		posix.join,
 		() => "/fixture/agent",
+		caps,
 	);
 }
 function model(id = "claude-opus", contextWindow = 1_000_000, provider = "anthropic") {
@@ -50,8 +53,9 @@ function setup(models, { global, project, active = models[0], idle = true } = {}
 		hasUI: true,
 		ui: { notify: (message, severity) => notices.push({ message, severity }) },
 		isIdle: () => idle,
+		sessionManager: { getBranch: () => [] },
 	};
-	makeExtension(files)({ on: (name, handler) => handlers.set(name, handler) });
+	makeExtension(files)({ on: (name, handler) => handlers.set(name, handler), registerCommand: () => {} });
 	return {
 		ctx, notices, files, setIdle: (value) => { idle = value; },
 		emit: async (name) => handlers.get(name)?.({ type: name }, ctx),

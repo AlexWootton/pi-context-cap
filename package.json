@@ -20,11 +20,15 @@
 	"bugs": {
 		"url": "https://github.com/AlexWootton/pi-context-cap/issues"
 	},
+	"type": "module",
+	"scripts": {
+		"test": "node --test test/"
+	},
 	"pi": {
 		"extensions": ["./index.ts"]
 	},
-	"files": ["index.ts", "README.md", "LICENSE"],
+	"files": ["index.ts", "caps.ts", "README.md", "LICENSE"],
 	"peerDependencies": {
-		"@mariozechner/pi-coding-agent": "*"
+		"@mariozechner/pi-coding-agent": ">=0.73.1"
 	}
 }

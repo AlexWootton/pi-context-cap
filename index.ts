@@ -41,6 +41,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@mariozechner/pi-coding-agent";
+import * as caps from "./caps.ts";
 
 interface CapConfig {
 	/** Target contextWindow value to cap affected models at. */
@@ -66,6 +67,16 @@ const DEFAULT_CONFIG: CapConfig = {
 // Pi's default reserve, not a claim about the user's live compaction settings.
 const DEFAULT_RESERVE_TOKENS = 16_384;
 type Warn = (message: string) => void;
+type Model = NonNullable<ExtensionContext["model"]>;
+
+const ENTRY_TYPE = "context-cap";
+const COMPLETIONS = ["status", "off", "max", "50", "75", "128k", "200k", "272k", "400k", "500k", "1m"];
+const ISOLATION_NOTICE = "session caps require one live Pi session per process; use a separate process";
+// Sessions in this process, and those with an active session cap. Pi shares model objects between them.
+const PROCESS_SESSIONS = Symbol.for("pi-context-cap.sessions");
+const { live: liveSessions, capped: cappedSessions } = ((globalThis as {
+	[PROCESS_SESSIONS]?: { live: Set<symbol>; capped: Set<symbol> };
+})[PROCESS_SESSIONS] ??= { live: new Set(), capped: new Set() });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -171,11 +182,7 @@ function getConfiguredCap(modelId: string, window: number, cfg: CapConfig): numb
  * Never increase the reported window or infer a native window from a mutated object.
  * This intentionally retains the original extension's downward-only behavior.
  */
-function applyConfiguredCap(
-	model: NonNullable<ExtensionContext["model"]>,
-	cfg: CapConfig,
-	warn: Warn,
-): boolean {
+function applyConfiguredCap(model: Model, cfg: CapConfig, warn: Warn): boolean {
 	const window = model.contextWindow;
 	// Some providers use zero or no window to indicate unknown limits.
 	if (window == null || window === 0) return false;
@@ -193,9 +200,19 @@ function applyConfiguredCap(
 		// A custom reserve may be smaller; do not silently override valid user config.
 		warn(`cap ${cap} is at or below Pi's default compaction reserve (${DEFAULT_RESERVE_TOKENS}); check your configured reserveTokens and keepRecentTokens`);
 	}
+	return writeCap(model, cap, warn);
+}
+
+/** Applies a session cap from the model's native window, so it can raise as well as lower. */
+function applySessionCap(model: Model, cap: caps.SessionCap, warn: Warn): boolean {
+	const native = caps.nativeWindow(model);
+	return native !== undefined && writeCap(model, caps.sessionWindow(cap, native), warn);
+}
+
+function writeCap(model: Model, cap: number, warn: Warn): boolean {
+	const label = `${model.provider}/${model.id}`;
 	try {
-		model.contextWindow = cap;
-		if (model.contextWindow !== cap) {
+		if (!caps.writeWindow(model, cap)) {
 			warn(`${label}: contextWindow update was not retained`);
 			return false;
 		}
@@ -209,6 +226,8 @@ function applyConfiguredCap(
 export default function (pi: ExtensionAPI) {
 	let cfg: CapConfig | undefined;
 	let configCwd: string | undefined;
+	let sessionCap: caps.SessionCap | undefined;
+	const session = Symbol("pi-context-cap session");
 	const warned = new Set<string>();
 
 	function warning(ctx: ExtensionContext): Warn {
@@ -228,25 +247,101 @@ export default function (pi: ExtensionAPI) {
 		return cfg;
 	}
 
+	function isOnlySession(): boolean {
+		return liveSessions.size === 1 && liveSessions.has(session);
+	}
+
+	/** The session cap wins over config, but only while this is the process's only live session. */
+	function capModel(model: Model, settings: CapConfig, warn: Warn): boolean {
+		if (!sessionCap || !isOnlySession()) return applyConfiguredCap(model, settings, warn);
+		cappedSessions.add(session);
+		return applySessionCap(model, sessionCap, warn);
+	}
+
+	/** Caps the whole registry and the active model; returns how many provider/model IDs were capped. */
+	function sweep(ctx: ExtensionContext, warn: Warn): number {
+		const settings = configFor(ctx, warn);
+		const models = new Set(ctx.modelRegistry.getAll());
+		if (ctx.model) models.add(ctx.model);
+		const cappedIds = new Set<string>();
+		for (const model of models) {
+			if (capModel(model, settings, warn)) {
+				cappedIds.add(JSON.stringify([model.provider, model.id]));
+			}
+		}
+		return cappedIds.size;
+	}
+
+	/** Replaces this session's cap: restore native windows, then reapply from them. */
+	function setSessionCap(next: caps.SessionCap | undefined, ctx: ExtensionContext, warn: Warn): void {
+		if (sessionCap || next) caps.restoreWindows(ctx.model ? [ctx.model] : []);
+		sessionCap = next;
+		if (!next) cappedSessions.delete(session);
+		sweep(ctx, warn);
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		warned.clear();
 		const warn = warning(ctx);
 		cfg = loadConfig(ctx.cwd, warn);
 		configCwd = ctx.cwd;
+		liveSessions.add(session);
+		sessionCap = readBranchCap(ctx);
+		if (!isOnlySession()) {
+			// Another live session shares these model objects, so no session may keep a session cap.
+			if (cappedSessions.size > 0) caps.restoreWindows(ctx.model ? [ctx.model] : []);
+			if (sessionCap || cappedSessions.size > 0) warn(ISOLATION_NOTICE);
+			cappedSessions.clear();
+		}
 		// Preserve the original session_start registry sweep. Subsequent input
 		// and selection events are separately guarded against streaming.
-		const models = new Set(ctx.modelRegistry.getAll());
-		if (ctx.model) models.add(ctx.model);
-		const cappedIds = new Set<string>();
-		for (const model of models) {
-			if (applyConfiguredCap(model, cfg, warn)) {
-				cappedIds.add(JSON.stringify([model.provider, model.id]));
-			}
-		}
-		if (cappedIds.size > 0) {
-			ctx.ui.notify(`context-cap: capped ${cappedIds.size} model(s)`, "info");
+		const cappedCount = sweep(ctx, warn);
+		if (cappedCount > 0) {
+			ctx.ui.notify(`context-cap: capped ${cappedCount} model(s)`, "info");
 		}
 	});
+
+	pi.on("session_tree", async (_event, ctx) => setSessionCap(readBranchCap(ctx), ctx, warning(ctx)));
+
+	pi.on("session_shutdown", async () => {
+		liveSessions.delete(session);
+		// Leave native windows for the next session, which reapplies its own caps.
+		if (cappedSessions.delete(session)) caps.restoreWindows();
+	});
+
+	pi.registerCommand("context-cap", {
+		description: "Show or set a session-local context-window cap: /context-cap [50|200k|max|off]",
+		getArgumentCompletions: (prefix) =>
+			COMPLETIONS.filter((value) => value.startsWith(prefix.trim().toLowerCase())).map((value) => ({ value, label: value })),
+		handler: async (args, ctx) => {
+			try {
+				runCommand(args, ctx);
+			} catch (error) {
+				ctx.ui.notify(`context-cap: ${(error as Error).message}`, "error");
+			}
+		},
+	});
+
+	// Applies immediately, even while streaming: a session close to its limit can lower
+	// the threshold before Pi's next compaction check. This is the only streaming write.
+	function runCommand(args: string, ctx: ExtensionContext): void {
+		if (!isOnlySession()) throw new Error(ISOLATION_NOTICE);
+		const command = caps.parseCapCommand(args);
+		if (command.kind !== "status") {
+			const next = command.kind === "set" ? command.cap : undefined;
+			pi.appendEntry(ENTRY_TYPE, next ?? {});
+			setSessionCap(next, ctx, warning(ctx));
+		}
+		ctx.ui.notify(`context-cap: ${describeStatus(ctx)}`, "info");
+	}
+
+	function describeStatus(ctx: ExtensionContext): string {
+		const active = sessionCap ? `session cap ${caps.formatSessionCap(sessionCap)}` : "configured caps";
+		const model = ctx.model;
+		const native = model && caps.nativeWindow(model);
+		if (!model || native === undefined) return active;
+		return `${active}; ${model.id}: ${caps.formatTokens(model.contextWindow)} / native ${caps.formatTokens(native)}`;
+	}
 
 	// Refresh only the selected model and its registry entry before an idle prompt.
 	// Never mutate metadata during streaming. Avoid sweeping the shared registry
@@ -257,10 +352,15 @@ export default function (pi: ExtensionAPI) {
 		const active = ctx.model;
 		const settings = configFor(ctx, warn);
 		const registryEntry = ctx.modelRegistry.find(active.provider, active.id);
-		if (registryEntry && registryEntry !== active) applyConfiguredCap(registryEntry, settings, warn);
-		applyConfiguredCap(active, settings, warn);
+		if (registryEntry && registryEntry !== active) capModel(registryEntry, settings, warn);
+		capModel(active, settings, warn);
 	}
 
 	pi.on("model_select", async (_event, ctx) => capSelected(ctx));
 	pi.on("input", async (_event, ctx) => capSelected(ctx));
+}
+
+function readBranchCap(ctx: ExtensionContext): caps.SessionCap | undefined {
+	const entry = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === ENTRY_TYPE);
+	return entry?.type === "custom" ? caps.readSessionCap(entry.data) : undefined;
 }
