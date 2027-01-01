@@ -195,7 +195,9 @@ function applyConfiguredCap(model: Model, cfg: CapConfig, warn: Warn): boolean {
 		return false;
 	}
 	const cap = getConfiguredCap(model.id, window, cfg);
-	return cap !== undefined && writeCap(model, cap, warn);
+	if (cap === undefined) return false;
+	warnIfBelowReserve(cap, warn);
+	return writeCap(model, cap, warn);
 }
 
 /** Applies a session cap from the model's native window, so it can raise as well as lower. */
@@ -204,12 +206,14 @@ function applySessionCap(model: Model, cap: caps.SessionCap, warn: Warn): boolea
 	return native !== undefined && writeCap(model, caps.sessionWindow(cap, native), warn);
 }
 
+function warnIfBelowReserve(cap: number, warn: Warn): void {
+	if (cap > DEFAULT_RESERVE_TOKENS) return;
+	// A custom reserve may be smaller; do not silently override valid user config.
+	warn(`cap ${cap} is at or below Pi's default compaction reserve (${DEFAULT_RESERVE_TOKENS}); check your configured reserveTokens and keepRecentTokens`);
+}
+
 function writeCap(model: Model, cap: number, warn: Warn): boolean {
 	const label = `${model.provider}/${model.id}`;
-	if (cap <= DEFAULT_RESERVE_TOKENS) {
-		// A custom reserve may be smaller; do not silently override valid user config.
-		warn(`cap ${cap} is at or below Pi's default compaction reserve (${DEFAULT_RESERVE_TOKENS}); check your configured reserveTokens and keepRecentTokens`);
-	}
 	try {
 		if (!caps.writeWindow(model, cap)) {
 			warn(`${label}: contextWindow update was not retained`);
@@ -330,6 +334,10 @@ export default function (pi: ExtensionAPI) {
 			const next = command.kind === "set" ? command.cap : undefined;
 			pi.appendEntry(ENTRY_TYPE, next ?? {});
 			setSessionCap(next, ctx, warning(ctx));
+			// Session caps reach every registry model; only a lowered active window is worth a warning.
+			const window = ctx.model?.contextWindow;
+			const native = ctx.model && caps.nativeWindow(ctx.model);
+			if (next && window && native && window < native) warnIfBelowReserve(window, warning(ctx));
 		}
 		ctx.ui.notify(`context-cap: ${describeStatus(ctx)}`, "info");
 	}

@@ -41,6 +41,17 @@ it("truncates low, fractional and oversized command caps without storing non-fin
 	assert.deepEqual(session.entries().at(-1)?.data, { percent: 100 });
 });
 
+it("warns about a small session cap only for the active model's lowered window", async (t) => {
+	const session = harness(t, { models: [model(), model("tiny", 4_096), model("small", 32_768)] });
+	await session.start();
+	await session.command("max");
+	await session.command("50");
+	assert.deepEqual(session.windows(), [500_000, 2_048, 16_384]);
+	assert(!session.notices.some((n) => /compaction reserve/.test(n.message)));
+	await session.command("1%");
+	assert.match(session.notices.find((n) => n.level === "warning")?.message ?? "", /cap 10000 is at or below/);
+});
+
 it("truncates malformed and oversized persisted entries and does not rewrite them", async (t) => {
 	const session = harness(t);
 	await session.start();
